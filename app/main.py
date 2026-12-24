@@ -69,6 +69,16 @@ async def health():
     return {"ok": True}
 
 
+@app.get("/")
+async def root():
+    return {
+        "name": "Tomato Live",
+        "status": "ok",
+        "docs": "/docs",
+        "health": "/health",
+    }
+
+
 @app.post("/api/eval/actors")
 async def eval_actors(payload: EvalActors):
     if not settings.eval_enabled:
