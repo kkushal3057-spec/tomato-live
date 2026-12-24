@@ -3,6 +3,7 @@ import hmac
 import json
 import os
 import time
+from contextlib import closing
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -11,6 +12,7 @@ os.environ.setdefault("DATABASE_URL", "sqlite:///./test_tomato.db")
 os.environ.setdefault("ENABLE_EVAL_ACTORS", "true")
 
 from app.main import app
+from app.db import connect
 
 
 def auth(token: str) -> dict:
@@ -111,6 +113,36 @@ def test_order_lifecycle_and_idempotency():
             headers=auth(rider["token"]),
         )
         assert illegal.status_code == 409
+
+        picked_up = client.post(
+            f"/api/orders/{order_id}/status",
+            json={"status": "PICKED_UP"},
+            headers=auth(rider["token"]),
+        )
+        assert picked_up.status_code == 200
+        delivered = client.post(
+            f"/api/orders/{order_id}/status",
+            json={"status": "DELIVERED"},
+            headers=auth(rider["token"]),
+        )
+        assert delivered.status_code == 200
+
+        with closing(connect()) as connection:
+            active_assignments = connection.execute(
+                "SELECT COUNT(*) AS count FROM rider_assignments "
+                "WHERE rider_id=? AND active=1",
+                (rider["id"],),
+            ).fetchone()["count"]
+        assert active_assignments == 0
+
+        support = client.post(
+            "/api/support/ask",
+            json={"order_id": order_id, "question": "why is it late?"},
+            headers=auth(customer["token"]),
+        )
+        assert support.status_code == 200
+        assert support.json()["status"] == "DELIVERED"
+        assert support.json()["delay_reason"] == "not_late"
 
 
 def test_forged_webhook_rejected():

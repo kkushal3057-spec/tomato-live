@@ -24,6 +24,7 @@ from app.services import (
     now,
     order_dict,
 )
+from app.support_tools import run_support_tool
 
 
 @asynccontextmanager
@@ -221,6 +222,12 @@ async def update_order_status(
             "(order_id, status, actor_id, created_at) VALUES (?, ?, ?, ?)",
             (order_id, target, actor["id"], timestamp),
         )
+        if target in {"DELIVERED", "CANCELLED"}:
+            connection.execute(
+                "UPDATE rider_assignments SET active=0 "
+                "WHERE order_id=? AND active=1",
+                (order_id,),
+            )
         row = connection.execute(
             "SELECT * FROM orders WHERE id = ?", (order_id,)
         ).fetchone()
@@ -441,23 +448,42 @@ async def payment_webhook(
 @app.post("/api/support/ask")
 async def support_ask(payload: SupportAsk, actor: dict = Depends(get_actor)):
     require_role(actor, "customer", "admin")
-    with closing(connect()) as connection:
-        order = connection.execute(
-            "SELECT * FROM orders WHERE id=?", (payload.order_id,)
-        ).fetchone()
-    if order is None:
+    try:
+        order = run_support_tool(
+            "get_order_status", {"order_id": payload.order_id}
+        )
+    except LookupError:
         raise HTTPException(status_code=404, detail="Order not found")
     if actor["role"] == "customer" and order["customer_id"] != actor["id"]:
         raise HTTPException(status_code=403, detail="Not your order")
     question = payload.question.lower()
+    delay_classification = run_support_tool(
+        "classify_delay_reason", {"status": order["status"]}
+    )
     if "late" in question or "why" in question:
-        if order["status"] in {"DELIVERED", "CANCELLED"}:
-            answer = f"Your order is {order['status'].lower()}."
-        else:
-            answer = (
-                f"Your order is currently {order['status'].lower()}. "
-                "It may be late because the restaurant or rider is still processing it."
-            )
+        answer_by_reason = {
+            "awaiting_payment_or_restaurant_acceptance": (
+                "Your order is waiting for payment or restaurant acceptance."
+            ),
+            "restaurant_preparation": (
+                "Your order is with the restaurant and is being prepared."
+            ),
+            "rider_dispatch": (
+                "Your order is ready and waiting for rider dispatch."
+            ),
+            "rider_en_route": "Your rider is en route to the delivery location.",
+            "not_late": "Your order has been delivered.",
+            "cancelled": "Your order was cancelled.",
+        }
+        answer = answer_by_reason.get(
+            delay_classification["delay_reason"],
+            f"Your order is currently {order['status'].lower()}.",
+        )
     else:
         answer = f"Your order is currently {order['status'].lower()}."
-    return {"answer": answer, "order_id": order["id"], "status": order["status"]}
+    return {
+        "answer": answer,
+        "order_id": order["id"],
+        "status": order["status"],
+        "delay_reason": delay_classification["delay_reason"],
+    }

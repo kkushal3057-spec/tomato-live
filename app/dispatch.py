@@ -31,6 +31,12 @@ class DispatchWorker:
                 await self.task
 
     async def enqueue(self, order_id: str) -> None:
+        with transaction() as connection:
+            connection.execute(
+                "INSERT INTO dispatch_queue (order_id, queued_at) VALUES (?, ?) "
+                "ON CONFLICT(order_id) DO UPDATE SET queued_at=excluded.queued_at",
+                (order_id, now()),
+            )
         await self.queue.put(order_id)
 
     async def run(self) -> None:
@@ -47,6 +53,10 @@ class DispatchWorker:
                 "SELECT * FROM orders WHERE id = ?", (order_id,)
             ).fetchone()
         if order is None or order["status"] != "READY":
+            with transaction() as connection:
+                connection.execute(
+                    "DELETE FROM dispatch_queue WHERE order_id=?", (order_id,)
+                )
             return
         cutoff = now() - 60
         candidates = available_riders(
@@ -68,6 +78,8 @@ class DispatchWorker:
                         "DELETE FROM dispatch_queue WHERE order_id=?", (order_id,)
                     )
                 return
+        await asyncio.sleep(5)
+        await self.enqueue(order_id)
 
     async def _timeout(self, offer_id: str) -> None:
         await asyncio.sleep(settings.offer_timeout_seconds)
